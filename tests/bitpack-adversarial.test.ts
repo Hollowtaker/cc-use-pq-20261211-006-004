@@ -19,9 +19,15 @@ import {
   sealArbitrarySbr2Payload,
 } from "../src/fuzz/adversarialMutator.js";
 import {
+  CHANNEL_CREST_SETTLE,
+  CHANNEL_DRIVE_TORQUE,
+  CHANNEL_INCLINATION,
+  CHANNEL_RAW_DISCHARGE,
   CodecFaultError,
   FLAG_BITPACK_RICE,
   FLAG_NOTE_TAG,
+  FLAG_PARTIAL_CHANNEL_EVIDENCE,
+  isChannelMeasured,
   MAX_UNARY_QUOTIENT,
   RecordKind,
 } from "../src/types/contracts.js";
@@ -80,6 +86,54 @@ describe("内层位流游标与差分扇区对抗编解码", () => {
       7,
     );
     assert.deepEqual(decoded, sweepPayload);
+  });
+
+  it("分通道在场掩码使合法零值与缺测扭矩在同扇区跨次记录中各自保真", () => {
+    const partialSweep = {
+      kind: RecordKind.SLEW_SECTOR_SWEEP as const,
+      sweepDurationSec: 45,
+      cells: [
+        { sectorIndex: 4, rawDischargeKg: 52_000, inclinationMdeg: 2_400, driveTorqueNm: 0, crestSettleUm: 24_000,
+          measuredChannels: CHANNEL_RAW_DISCHARGE | CHANNEL_INCLINATION | CHANNEL_CREST_SETTLE },
+        { sectorIndex: 5, rawDischargeKg: 0, inclinationMdeg: 2_500, driveTorqueNm: 0, crestSettleUm: 25_200 },
+        { sectorIndex: 6, rawDischargeKg: 51_200, inclinationMdeg: 2_300, driveTorqueNm: 895_000, crestSettleUm: 23_800 },
+      ],
+    };
+    const encoded = encodeRecordPayload(2, partialSweep, 9);
+    assert.equal((encoded.flags & FLAG_PARTIAL_CHANNEL_EVIDENCE) !== 0, true);
+    const decoded = decodeRecordPayload(2, RecordKind.SLEW_SECTOR_SWEEP, encoded.flags, encoded.bytes, encoded.declaredLogicalUnits, 9);
+    assert.deepEqual(decoded, partialSweep);
+    const cells = decoded.kind === RecordKind.SLEW_SECTOR_SWEEP ? decoded.cells : [];
+    assert.equal(cells[0]?.measuredChannels, CHANNEL_RAW_DISCHARGE | CHANNEL_INCLINATION | CHANNEL_CREST_SETTLE);
+    assert.equal(cells[1]?.measuredChannels, undefined);
+    assert.equal(isChannelMeasured(cells[0]!, CHANNEL_DRIVE_TORQUE), false);
+    assert.equal(isChannelMeasured(cells[1]!, CHANNEL_DRIVE_TORQUE), true);
+    assert.equal(cells[1]?.driveTorqueNm, 0);
+
+    // 缺测通道携带非零数值必须被拒绝，防止把伪造值混入缺项。
+    assert.throws(
+      () => encodeRecordPayload(2, {
+        kind: RecordKind.SLEW_SECTOR_SWEEP, sweepDurationSec: 45,
+        cells: [{ sectorIndex: 4, rawDischargeKg: 52_000, inclinationMdeg: 2_400, driveTorqueNm: 910_000, crestSettleUm: 24_000,
+          measuredChannels: CHANNEL_RAW_DISCHARGE | CHANNEL_INCLINATION | CHANNEL_CREST_SETTLE }],
+      }, 10),
+      (err: unknown) => err instanceof CodecFaultError && err.faultCode === "PARTIAL_CHANNEL_MASK_INVALID",
+    );
+
+    // SBR1 定长格网不能表达缺测：拒绝降级，避免部分有效排料伪装成完整帧。
+    assert.throws(
+      () => encodeRecordPayload(1, { ...partialSweep, noteTag: undefined }, 9),
+      (err: unknown) => err instanceof CodecFaultError && err.faultCode === "V1_UNREPRESENTABLE_PAYLOAD",
+    );
+
+    // 全通道帧保持旧布局与旧摘要，不带掩码扩展。
+    const fullSweep = { kind: RecordKind.SLEW_SECTOR_SWEEP as const, sweepDurationSec: 45, cells: [
+      { sectorIndex: 4, rawDischargeKg: 52_000, inclinationMdeg: 2_400, driveTorqueNm: 910_000, crestSettleUm: 24_000 },
+    ] };
+    const fullEncoded = encodeRecordPayload(2, fullSweep, 11);
+    assert.equal((fullEncoded.flags & FLAG_PARTIAL_CHANNEL_EVIDENCE) === 0, true);
+    const fullDecoded = decodeRecordPayload(2, RecordKind.SLEW_SECTOR_SWEEP, fullEncoded.flags, fullEncoded.bytes, fullEncoded.declaredLogicalUnits, 11);
+    assert.deepEqual(fullDecoded, fullSweep);
   });
 
   it("即使外层帧头 CRC16 与整帧 CRC32 均合法，内层一元编码商越界仍被精准拦截", () => {

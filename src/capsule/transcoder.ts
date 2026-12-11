@@ -1,5 +1,6 @@
 import {
-  CodecFaultCode, CodecFaultError, CorruptSpan, ProtocolRevision, sha256Hex, TelemetryPayload,
+  ALL_MEASURED_CHANNELS, cellMeasuredMask, CodecFaultCode, CodecFaultError, CorruptSpan,
+  ProtocolRevision, RecordKind, sha256Hex, TelemetryPayload,
 } from "../types/contracts.js";
 import { computeSemanticDigest, decodeSingleFrameAt, encodeTelemetryFrame } from "./envelope.js";
 import { scanTelemetryBuffer, StreamScannerOptions } from "./streamScanner.js";
@@ -54,6 +55,16 @@ function adaptPayloadForTarget(
   attachProvenanceTagOnUpgrade: boolean,
 ): TelemetryPayload {
   if (targetRevision === 1) {
+    if (payload.kind === RecordKind.SLEW_SECTOR_SWEEP) {
+      const partial = payload.cells.find((c) => cellMeasuredMask(c) !== ALL_MEASURED_CHANNELS);
+      if (partial !== undefined) {
+        // SBR1 无法表达分通道缺测：拒绝把部分有效排料伪装成完整排料帧。
+        throw new CodecFaultError(
+          "V1_UNREPRESENTABLE_PAYLOAD",
+          `扇区 ${partial.sectorIndex} 存在缺测通道，SBR1 无法无损表达，禁止降级`,
+        );
+      }
+    }
     if (payload.noteTag !== undefined && stripNoteTagOnDowngrade) {
       const clone = { ...payload };
       delete (clone as { noteTag?: string }).noteTag;
@@ -76,12 +87,12 @@ export class CapsuleTranscoder {
     let targetCursor = 0;
 
     for (const frame of scanResult.frames) {
-      const adaptedPayload = adaptPayloadForTarget(
-        frame.payload, frame.revision, options.targetRevision, frame.rawSha256,
-        options.stripNoteTagOnDowngrade ?? false, options.attachProvenanceTagOnUpgrade ?? false,
-      );
       let encoded: Buffer;
       try {
+        const adaptedPayload = adaptPayloadForTarget(
+          frame.payload, frame.revision, options.targetRevision, frame.rawSha256,
+          options.stripNoteTagOnDowngrade ?? false, options.attachProvenanceTagOnUpgrade ?? false,
+        );
         encoded = encodeTelemetryFrame({
           revision: options.targetRevision,
           rigId: frame.rigId,

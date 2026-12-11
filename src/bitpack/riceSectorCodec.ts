@@ -1,16 +1,29 @@
 import { BitReader, BitWriter, selectOptimalRiceK } from "./bitcursor.js";
 import {
-  CalibrationAnchorPayload, CodecFaultError, decodeStrictUtf8Tag, encodeStrictUtf8Tag,
-  FLAG_BITPACK_RICE, FLAG_NOTE_TAG, MAX_NOTE_TAG_BYTES, PassSealDigestPayload,
+  ALL_MEASURED_CHANNELS, CalibrationAnchorPayload, CodecFaultError, decodeStrictUtf8Tag, encodeStrictUtf8Tag,
+  FLAG_BITPACK_RICE, FLAG_NOTE_TAG, FLAG_PARTIAL_CHANNEL_EVIDENCE, MAX_NOTE_TAG_BYTES, PassSealDigestPayload,
   ProtocolRevision, RecordKind, SectorCell, SlewSectorSweepPayload,
   StrideRelocationPayload, TelemetryPayload, TOTAL_SECTORS, TrimCorrectionPayload,
-  V1_UNIT_SCALE, validatePayloadSemantics,
+  V1_UNIT_SCALE, cellMeasuredMask, validatePayloadSemantics,
 } from "../types/contracts.js";
 
 export interface EncodedPayloadEnvelope {
   readonly bytes: Buffer;
   readonly flags: number;
   readonly declaredLogicalUnits: number;
+}
+
+/** SBR1 定长粗格网无法表达通道在场掩码；部分有效的排料帧必须拒绝降级为完整帧。 */
+function assertV1FullyMeasured(payload: TelemetryPayload): void {
+  if (payload.kind !== RecordKind.SLEW_SECTOR_SWEEP) return;
+  for (const cell of payload.cells) {
+    if (cellMeasuredMask(cell) !== ALL_MEASURED_CHANNELS) {
+      throw new CodecFaultError(
+        "V1_UNREPRESENTABLE_PAYLOAD",
+        `扇区 ${cell.sectorIndex} 存在缺测通道，SBR1 无法无损表达部分有效排料`,
+      );
+    }
+  }
 }
 
 function buildContiguousRuns(cells: readonly SectorCell[]): Array<{ startSector: number; runLength: number }> {
@@ -31,6 +44,7 @@ function assertV1GridAligned(value: number, fieldName: string): number {
 }
 
 function encodeV1Payload(payload: TelemetryPayload): EncodedPayloadEnvelope {
+  assertV1FullyMeasured(payload);
   if (payload.noteTag !== undefined) {
     throw new CodecFaultError("PRECISION_LOSS_DOWNGRADE", "v1 协议不支持携带 UTF-8 备注标签，降级将丢失标签");
   }
@@ -177,6 +191,13 @@ function appendOptionalNoteTag(writer: BitWriter, noteTag: string | undefined): 
   return FLAG_BITPACK_RICE | FLAG_NOTE_TAG;
 }
 
+function appendChannelPresenceMask(writer: BitWriter, cells: readonly SectorCell[]): boolean {
+  const partial = cells.some((cell) => cellMeasuredMask(cell) !== ALL_MEASURED_CHANNELS);
+  if (!partial) return false;
+  for (const cell of cells) writer.writeBits(cellMeasuredMask(cell) & 0x0f, 4);
+  return true;
+}
+
 function readOptionalNoteTag(reader: BitReader, flags: number, baseByteOffset: number): string | undefined {
   if ((flags & FLAG_NOTE_TAG) === 0) return undefined;
   const tagLen = reader.readBits(7);
@@ -187,6 +208,7 @@ function readOptionalNoteTag(reader: BitReader, flags: number, baseByteOffset: n
 function encodeV2Payload(payload: TelemetryPayload): EncodedPayloadEnvelope {
   const writer = new BitWriter();
   let declaredLogicalUnits = 1;
+  let partialChannelEvidence = false;
   switch (payload.kind) {
     case RecordKind.CALIBRATION_ANCHOR:
       writer.writeBits(payload.anchorEpoch, 16);
@@ -205,6 +227,7 @@ function encodeV2Payload(payload: TelemetryPayload): EncodedPayloadEnvelope {
       writeDifferentialChannel(writer, payload.cells.map((c) => c.inclinationMdeg));
       writeDifferentialChannel(writer, payload.cells.map((c) => c.driveTorqueNm));
       writeDifferentialChannel(writer, payload.cells.map((c) => c.crestSettleUm));
+      partialChannelEvidence = appendChannelPresenceMask(writer, payload.cells);
       break;
     }
     case RecordKind.STRIDE_RELOCATION:
@@ -232,7 +255,7 @@ function encodeV2Payload(payload: TelemetryPayload): EncodedPayloadEnvelope {
       break;
   }
   const flags = appendOptionalNoteTag(writer, payload.noteTag);
-  return { bytes: writer.toBuffer(), flags, declaredLogicalUnits };
+  return { bytes: writer.toBuffer(), flags: partialChannelEvidence ? flags | FLAG_PARTIAL_CHANNEL_EVIDENCE : flags, declaredLogicalUnits };
 }
 
 function decodeV2Payload(kind: RecordKind, flags: number, bytes: Uint8Array, declaredUnits: number, recordSeq: number, baseOffset: number): TelemetryPayload {
@@ -273,10 +296,32 @@ function decodeV2Payload(kind: RecordKind, flags: number, bytes: Uint8Array, dec
       const inclinations = readDifferentialChannel(reader, sectors.length);
       const torques = readDifferentialChannel(reader, sectors.length);
       const settlements = readDifferentialChannel(reader, sectors.length);
-      const cells: SectorCell[] = sectors.map((sectorIndex, idx) => ({
-        sectorIndex, rawDischargeKg: discharges[idx] ?? 0, inclinationMdeg: inclinations[idx] ?? 0,
-        driveTorqueNm: torques[idx] ?? 0, crestSettleUm: settlements[idx] ?? 0,
-      }));
+      const hasPartial = (flags & FLAG_PARTIAL_CHANNEL_EVIDENCE) !== 0;
+      const masks: number[] = [];
+      let anyNonFull = false;
+      for (let i = 0; i < sectors.length; i += 1) {
+        let mask = ALL_MEASURED_CHANNELS;
+        if (hasPartial) {
+          mask = reader.readBits(4);
+          if (mask < 1 || mask > ALL_MEASURED_CHANNELS) {
+            throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", `扇区 ${sectors[i]} 通道在场掩码非法: ${mask}`, baseOffset, reader.bitOffset);
+          }
+          if (mask !== ALL_MEASURED_CHANNELS) anyNonFull = true;
+        }
+        masks.push(mask);
+      }
+      if (hasPartial && !anyNonFull) {
+        throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", "置位部分通道标志但全部扇区均为全通道", baseOffset, reader.bitOffset);
+      }
+      const cells: SectorCell[] = sectors.map((sectorIndex, idx) => {
+        const mask = masks[idx] ?? ALL_MEASURED_CHANNELS;
+        return {
+          sectorIndex, rawDischargeKg: discharges[idx] ?? 0, inclinationMdeg: inclinations[idx] ?? 0,
+          driveTorqueNm: torques[idx] ?? 0, crestSettleUm: settlements[idx] ?? 0,
+          // 全通道单元采用缺省语义，保持与旧帧一致的规范形态；仅缺测单元显式携带掩码。
+          ...(hasPartial && mask !== ALL_MEASURED_CHANNELS ? { measuredChannels: mask } : {}),
+        };
+      });
       payload = withNote({ kind, sweepDurationSec, cells });
       break;
     }

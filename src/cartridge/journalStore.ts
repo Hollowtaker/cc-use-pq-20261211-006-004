@@ -1,7 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { BenchKinematicsLedger, FrameOccurrenceEvidence, IngestCartridgeSummary, StrideCoordinateSnapshot } from "../bench/kinematicsLedger.js";
-import { CommissioningAuditReport, PassAuditor } from "../bench/passAuditor.js";
+import {
+  BenchKinematicsLedger, FrameOccurrenceEvidence, IngestCartridgeSummary,
+  StrideCoordinateSnapshot, SupplementRejection, TorqueSupplementMeasurement, TorqueSupplementOutcome,
+} from "../bench/kinematicsLedger.js";
+import {
+  CommissioningAuditReport, PassAuditor, PassItemCheck,
+} from "../bench/passAuditor.js";
 import { decodeSingleFrameAt } from "../capsule/envelope.js";
 import { scanTelemetryBuffer, StreamScannerOptions } from "../capsule/streamScanner.js";
 import { CorruptSpan, sha256Hex } from "../types/contracts.js";
@@ -43,13 +48,24 @@ export interface CommissioningReleaseCertificate {
   readonly peakTorqueNm: number;
   readonly sweepCount: number;
   readonly frameSlices: readonly CertifiedFrameSliceRef[];
+  readonly itemChecks: readonly PassItemCheck[];
+  readonly torqueEvidenceComplete: boolean;
+  readonly supplementDigests: readonly string[];
   readonly certificateDigest: string;
 }
 
+export interface PersistedSupplementSubmission {
+  readonly submissionId: string;
+  readonly measurements: readonly TorqueSupplementMeasurement[];
+  readonly status: "ACCEPTED" | "REJECTED_ATOMIC";
+  readonly rejected: readonly SupplementRejection[];
+}
+
 interface PersistedJournalManifest {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly entries: readonly StoredCartridgeEntry[];
   readonly certificates: readonly CommissioningReleaseCertificate[];
+  readonly supplements?: readonly PersistedSupplementSubmission[];
   readonly manifestBodySha256: string;
 }
 
@@ -71,8 +87,36 @@ function sanitizeIdForFilename(id: string): string {
   return cleaned.length > 0 ? cleaned : "cartridge";
 }
 
-const computeManifestBodyDigest = (entries: readonly StoredCartridgeEntry[], certificates: readonly CommissioningReleaseCertificate[]): string =>
-  sha256Hex(JSON.stringify({ schemaVersion: 1, entries, certificates }));
+const computeManifestBodyDigest = (
+  entries: readonly StoredCartridgeEntry[], certificates: readonly CommissioningReleaseCertificate[],
+  supplements: readonly PersistedSupplementSubmission[],
+): string => sha256Hex(JSON.stringify({ schemaVersion: 2, entries, certificates, supplements }));
+
+const computeLegacyManifestBodyDigest = (
+  entries: readonly StoredCartridgeEntry[], certificates: readonly CommissioningReleaseCertificate[],
+): string => sha256Hex(JSON.stringify({ schemaVersion: 1, entries, certificates }));
+
+/** 凭据摘要主体（字段顺序与签发/复验必须一致）。 */
+const certificateBody = (cert: CommissioningReleaseCertificate): Record<string, unknown> => ({
+  certificateId: cert.certificateId, rigId: cert.rigId, passId: cert.passId, strideCoordinate: cert.strideCoordinate,
+  calibratedMassKg: cert.calibratedMassKg, peakTorqueNm: cert.peakTorqueNm, sweepCount: cert.sweepCount,
+  frameSlices: cert.frameSlices, itemChecks: cert.itemChecks,
+  torqueEvidenceComplete: cert.torqueEvidenceComplete, supplementDigests: cert.supplementDigests,
+});
+
+/**
+ * 旧清单中的凭据尚无分项与补测字段：当时放行意味着全通道证据完整，按缺省补齐；
+ * 由于清单本身通过摘要校验，按新字段形态重签摘要以保持重启后可复验。
+ */
+const normalizeLegacyCertificate = (cert: CommissioningReleaseCertificate): CommissioningReleaseCertificate => {
+  const normalized: CommissioningReleaseCertificate = {
+    ...cert,
+    itemChecks: cert.itemChecks ?? [],
+    torqueEvidenceComplete: cert.torqueEvidenceComplete ?? true,
+    supplementDigests: cert.supplementDigests ?? [],
+  };
+  return { ...normalized, certificateDigest: sha256Hex(JSON.stringify(certificateBody(normalized))) };
+};
 
 function writeFileAtomic(targetPath: string, data: Uint8Array | string): void {
   const dir = path.dirname(targetPath);
@@ -91,6 +135,7 @@ export class CartridgeJournalStore {
   private readonly auditor = new PassAuditor();
   private readonly entries: StoredCartridgeEntry[] = [];
   private readonly certificates: CommissioningReleaseCertificate[] = [];
+  private readonly supplements: PersistedSupplementSubmission[] = [];
   private readonly cleanedTempFiles: string[] = [];
 
   private constructor(storeDir: string, scannerOptions: StreamScannerOptions = {}) {
@@ -125,14 +170,27 @@ export class CartridgeJournalStore {
       ingestOrder: order, cartridgeId, blobRelativePath: relativeBlob, byteLength: rawCopy.length,
       rawSha256: sha256Hex(rawCopy), decodedFrameCount: scanResult.frames.length, corruptSpans: scanResult.corruptSpans,
     };
-    this.persistManifest([...this.entries, entry], this.certificates);
+    this.persistManifest([...this.entries, entry], this.certificates, this.supplements);
     this.entries.push(entry);
     const summary = this.ledger.ingestScanResult(cartridgeId, scanResult);
     return { entry, summary, auditReport: this.auditor.auditLedger(this.ledger) };
   }
 
-  public issueReleaseCertificate(certificateId: string, rigId: number, passId: number): CommissioningReleaseCertificate {
-    if (this.certificates.some((c) => c.certificateId === certificateId)) {
+  /** 厂检站补测受理：整批原子，受理结果持久化并在重启后确定性重放。 */
+  public submitTorqueSupplements(submissionId: string, measurements: readonly TorqueSupplementMeasurement[]): TorqueSupplementOutcome {
+    const outcome = this.ledger.submitTorqueSupplements(submissionId, measurements);
+    if (outcome.status === "ACCEPTED") {
+      this.supplements.push({ submissionId, measurements, status: "ACCEPTED", rejected: [] });
+    } else if (outcome.rejected.every((r) => r.reasonCode !== "DUPLICATE_SUBMISSION")) {
+      this.supplements.push({ submissionId, measurements, status: "REJECTED_ATOMIC", rejected: outcome.rejected });
+    }
+    this.persistManifest(this.entries, this.certificates, this.supplements);
+    return outcome;
+  }
+
+  public getSupplementSubmissions(): readonly PersistedSupplementSubmission[] { return [...this.supplements]; }
+
+  public issueReleaseCertificate(certificateId: string, rigId: number, passId: number): CommissioningReleaseCertificate {    if (this.certificates.some((c) => c.certificateId === certificateId)) {
       throw new JournalIntegrityError("DUPLICATE_CERTIFICATE_ID", `放行凭据编号重复: ${certificateId}`);
     }
     const verdict = this.auditor.auditLedger(this.ledger).passes.find((p) => p.rigId === rigId && p.passId === passId);
@@ -150,12 +208,19 @@ export class CartridgeJournalStore {
         endOffset: primary.endOffset, rawSha256: primary.rawSha256, semanticDigest: primary.semanticDigest,
       });
     }
-    const bodyForDigest = {
+    const supplementDigests = passState.acceptedSupplements.size === 0
+      ? []
+      : [sha256Hex(JSON.stringify(this.ledger.getAcceptedSupplements(rigId, passId).map((s) => [s.sweepSeq, s.sectorIndex, s.driveTorqueNm, s.submissionId, s.sourceCartridgeId, s.sourceStartOffset, s.sourceEndOffset, s.sourceRawSha256])))];
+    const bodyForDigest: CommissioningReleaseCertificate = {
       certificateId, rigId, passId, strideCoordinate: this.ledger.getStrideSnapshot(rigId, verdict.strideIndex),
       calibratedMassKg: verdict.calibratedMassKg, peakTorqueNm: verdict.peakTorqueNm, sweepCount: verdict.observedSweepCount, frameSlices,
+      itemChecks: verdict.itemChecks, torqueEvidenceComplete: verdict.torqueEvidenceComplete, supplementDigests,
+      certificateDigest: "",
     };
-    const certificate: CommissioningReleaseCertificate = { ...bodyForDigest, certificateDigest: sha256Hex(JSON.stringify(bodyForDigest)) };
-    this.persistManifest(this.entries, [...this.certificates, certificate]);
+    const certificate: CommissioningReleaseCertificate = {
+      ...bodyForDigest, certificateDigest: sha256Hex(JSON.stringify(certificateBody(bodyForDigest))),
+    };
+    this.persistManifest(this.entries, [...this.certificates, certificate], this.supplements);
     this.certificates.push(certificate);
     return certificate;
   }
@@ -163,10 +228,7 @@ export class CartridgeJournalStore {
   public verifyReleaseCertificate(certificateId: string): CertificateVerificationResult {
     const cert = this.certificates.find((c) => c.certificateId === certificateId);
     if (cert === undefined) return { valid: false, certificateId, verifiedFrameCount: 0, failureReason: "未找到指定放行凭据" };
-    const expectedDigest = sha256Hex(JSON.stringify({
-      certificateId: cert.certificateId, rigId: cert.rigId, passId: cert.passId, strideCoordinate: cert.strideCoordinate,
-      calibratedMassKg: cert.calibratedMassKg, peakTorqueNm: cert.peakTorqueNm, sweepCount: cert.sweepCount, frameSlices: cert.frameSlices,
-    }));
+    const expectedDigest = sha256Hex(JSON.stringify(certificateBody(cert)));
     if (expectedDigest !== cert.certificateDigest) return { valid: false, certificateId, verifiedFrameCount: 0, failureReason: "放行凭据签名摘要不匹配" };
 
     let verifiedCount = 0;
@@ -205,12 +267,26 @@ export class CartridgeJournalStore {
     } catch (err) {
       throw new JournalIntegrityError("MANIFEST_CORRUPT_JSON", `卡带清单无法解析: ${String(err)}`);
     }
-    if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.entries) || !Array.isArray(parsed.certificates)) {
+    if (!Array.isArray(parsed.entries) || !Array.isArray(parsed.certificates)) {
       throw new JournalIntegrityError("MANIFEST_SCHEMA_INVALID", "卡带清单结构版本非法");
     }
-    if (parsed.manifestBodySha256 !== computeManifestBodyDigest(parsed.entries, parsed.certificates)) {
-      throw new JournalIntegrityError("MANIFEST_DIGEST_MISMATCH", "卡带清单摘要校验失败");
+    if (parsed.schemaVersion === 1) {
+      if (parsed.manifestBodySha256 !== computeLegacyManifestBodyDigest(parsed.entries, parsed.certificates)) {
+        throw new JournalIntegrityError("MANIFEST_DIGEST_MISMATCH", "卡带清单摘要校验失败");
+      }
+      parsed = {
+        ...parsed, schemaVersion: 2, supplements: [],
+        certificates: parsed.certificates.map(normalizeLegacyCertificate),
+      };
+      this.persistManifest(parsed.entries, parsed.certificates, []);
+    } else if (parsed.schemaVersion === 2 && Array.isArray(parsed.supplements)) {
+      if (parsed.manifestBodySha256 !== computeManifestBodyDigest(parsed.entries, parsed.certificates, parsed.supplements)) {
+        throw new JournalIntegrityError("MANIFEST_DIGEST_MISMATCH", "卡带清单摘要校验失败");
+      }
+    } else {
+      throw new JournalIntegrityError("MANIFEST_SCHEMA_INVALID", "卡带清单结构版本非法");
     }
+    const replaySupplements = parsed.supplements ?? [];
     for (const entry of parsed.entries) {
       const blobPath = path.join(this.storeDir, entry.blobRelativePath);
       if (!fs.existsSync(blobPath)) throw new JournalIntegrityError("BLOB_MISSING", `卡带原件缺失: ${entry.blobRelativePath}`);
@@ -220,6 +296,19 @@ export class CartridgeJournalStore {
       }
       this.entries.push(entry);
       this.ledger.ingestScanResult(entry.cartridgeId, scanTelemetryBuffer(rawBytes, this.scannerOptions));
+    }
+    // 补测在卡带重放之后按原受理顺序重放，保证重启后补测归属与放行判定确定性一致。
+    for (const submission of replaySupplements) {
+      if (submission.status === "ACCEPTED") {
+        const outcome = this.ledger.submitTorqueSupplements(submission.submissionId, submission.measurements);
+        if (outcome.status !== "ACCEPTED" || outcome.acceptedCount !== submission.measurements.length) {
+          throw new JournalIntegrityError("SUPPLEMENT_REPLAY_MISMATCH", `补测提交 ${submission.submissionId} 重放结果与清单不一致`);
+        }
+      } else {
+        // 已拒绝的批次按当时证据保留拒绝结论，只登记编号以拦截重复提交。
+        this.ledger.registerRejectedSupplementSubmission(submission.submissionId);
+      }
+      this.supplements.push(submission);
     }
     for (const cert of parsed.certificates) this.certificates.push(cert);
   }
@@ -235,9 +324,13 @@ export class CartridgeJournalStore {
     }
   }
 
-  private persistManifest(entries: readonly StoredCartridgeEntry[], certificates: readonly CommissioningReleaseCertificate[]): void {
+  private persistManifest(
+    entries: readonly StoredCartridgeEntry[], certificates: readonly CommissioningReleaseCertificate[],
+    supplements: readonly PersistedSupplementSubmission[],
+  ): void {
     writeFileAtomic(this.manifestPath, JSON.stringify({
-      schemaVersion: 1, entries, certificates, manifestBodySha256: computeManifestBodyDigest(entries, certificates),
+      schemaVersion: 2, entries, certificates, supplements,
+      manifestBodySha256: computeManifestBodyDigest(entries, certificates, supplements),
     }, null, 2));
   }
 }

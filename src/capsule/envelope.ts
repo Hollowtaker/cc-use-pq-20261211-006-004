@@ -1,7 +1,7 @@
 import { decodeRecordPayload, encodeRecordPayload } from "../bitpack/riceSectorCodec.js";
 import {
-  CodecFaultError, crc16Modbus, crc32Ieee, DecodedTelemetryFrame, HEADER_BYTE_LENGTH,
-  KNOWN_FLAGS_MASK, MAGIC_SBR1, MAGIC_SBR2, MAX_PAYLOAD_BYTES, ProtocolRevision,
+  ALL_MEASURED_CHANNELS, CodecFaultError, crc16Modbus, crc32Ieee, DecodedTelemetryFrame, HEADER_BYTE_LENGTH,
+  FLAG_PARTIAL_CHANNEL_EVIDENCE, KNOWN_FLAGS_MASK, MAGIC_SBR1, MAGIC_SBR2, MAX_PAYLOAD_BYTES, ProtocolRevision,
   RecordKind, sha256Hex, TelemetryPayload, TelemetryRecordInput, TOTAL_SECTORS, TRAILER_BYTE_LENGTH,
 } from "../types/contracts.js";
 
@@ -29,7 +29,13 @@ export function computeSemanticDigest(
       break;
     case RecordKind.SLEW_SECTOR_SWEEP:
       base["sweepDurationSec"] = payload.sweepDurationSec;
-      base["cells"] = payload.cells.map((c) => [c.sectorIndex, c.rawDischargeKg, c.inclinationMdeg, c.driveTorqueNm, c.crestSettleUm]);
+      base["cells"] = payload.cells.map((c) => {
+        const mask = c.measuredChannels ?? ALL_MEASURED_CHANNELS;
+        // 仅当存在缺测通道时附加掩码，保持旧帧逻辑摘要与既有凭据/等价比对完全兼容。
+        return mask === ALL_MEASURED_CHANNELS
+          ? [c.sectorIndex, c.rawDischargeKg, c.inclinationMdeg, c.driveTorqueNm, c.crestSettleUm]
+          : [c.sectorIndex, c.rawDischargeKg, c.inclinationMdeg, c.driveTorqueNm, c.crestSettleUm, mask];
+      });
       break;
     case RecordKind.STRIDE_RELOCATION:
       Object.assign(base, {
@@ -99,6 +105,9 @@ export function parseFrameHeader(buf: Uint8Array, offset = 0, streamBaseOffset =
   const flags = view.readUInt8(6);
   if ((flags & ~KNOWN_FLAGS_MASK) !== 0 || view.readUInt8(7) !== 0) throw new CodecFaultError("HEADER_RESERVED_FLAGS", "保留标志位含脏比特", absOffset);
   if (expectedRevision === 1 && flags !== 0) throw new CodecFaultError("V1_ILLEGAL_EXTENSION_FLAG", "v1 定长帧禁止置位扩展标志", absOffset);
+  if (rawKind !== RecordKind.SLEW_SECTOR_SWEEP && (flags & FLAG_PARTIAL_CHANNEL_EVIDENCE) !== 0) {
+    throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", "仅回转排料帧可携带分通道证据掩码", absOffset);
+  }
   const rigId = view.readUInt16BE(8), passId = view.readUInt16BE(10), recordSeq = view.readUInt32BE(12);
   if (rigId === 0 || passId === 0 || recordSeq === 0 || recordSeq > 0x7fffffff) throw new CodecFaultError("HEADER_IDENTITY_INVALID", "机组、趟次或序号非法", absOffset);
   const declaredLogicalUnits = view.readUInt16BE(16);

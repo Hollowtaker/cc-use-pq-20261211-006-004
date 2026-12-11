@@ -16,7 +16,9 @@ export const MAX_UNARY_QUOTIENT = 96;
 export const MAX_NOTE_TAG_BYTES = 64;
 export const FLAG_BITPACK_RICE = 0x01;
 export const FLAG_NOTE_TAG = 0x02;
-export const KNOWN_FLAGS_MASK = FLAG_BITPACK_RICE | FLAG_NOTE_TAG;
+/** v2 可选标志：扇区单元按通道携带 4 位在场掩码，缺测通道不再等同于测量零值。 */
+export const FLAG_PARTIAL_CHANNEL_EVIDENCE = 0x04;
+export const KNOWN_FLAGS_MASK = FLAG_BITPACK_RICE | FLAG_NOTE_TAG | FLAG_PARTIAL_CHANNEL_EVIDENCE;
 
 export type ProtocolRevision = 1 | 2;
 
@@ -36,7 +38,8 @@ export type CodecFaultCode =
   | "INNER_BITSTREAM_UNARY_OVERFLOW" | "INNER_BITSTREAM_DIRTY_PADDING" | "INNER_BITSTREAM_TRAILING_BYTES"
   | "INNER_BITSTREAM_RICE_PARAM_OOB" | "INNER_BITSTREAM_SECTOR_OOB" | "INNER_BITSTREAM_RUN_ORDER"
   | "DECLARED_UNITS_MISMATCH" | "PAYLOAD_VALUE_OUT_OF_RANGE" | "INVALID_UTF8_NOTE_TAG"
-  | "PRECISION_LOSS_DOWNGRADE" | "SESSION_MEMORY_BUDGET_EXCEEDED" | "RESYNC_BUDGET_EXCEEDED";
+  | "PRECISION_LOSS_DOWNGRADE" | "SESSION_MEMORY_BUDGET_EXCEEDED" | "RESYNC_BUDGET_EXCEEDED"
+  | "PARTIAL_CHANNEL_MASK_INVALID" | "V1_UNREPRESENTABLE_PAYLOAD";
 
 export class CodecFaultError extends Error {
   public readonly faultCode: CodecFaultCode;
@@ -57,9 +60,56 @@ export interface CalibrationAnchorPayload {
   readonly maxSectorLoadKg: number; readonly maxCrestSettleUm: number; readonly noteTag?: string;
 }
 
+export const CHANNEL_RAW_DISCHARGE = 0x1;
+export const CHANNEL_INCLINATION = 0x2;
+export const CHANNEL_DRIVE_TORQUE = 0x4;
+export const CHANNEL_CREST_SETTLE = 0x8;
+export const ALL_MEASURED_CHANNELS = CHANNEL_RAW_DISCHARGE | CHANNEL_INCLINATION | CHANNEL_DRIVE_TORQUE | CHANNEL_CREST_SETTLE;
+
+export type MeasuredChannelMask = number;
+
+/**
+ * 扇区单元：每个物理通道独立声明是否在本帧中留有测量证据。
+ * 缺省 `measuredChannels` 表示四通道全部有效（与旧卡带和旧 SBR1 语义一致）；
+ * 缺测通道的数值字段必须为零，但零值本身仍表示真实测量零，两者由掩码区分。
+ */
 export interface SectorCell {
   readonly sectorIndex: number; readonly rawDischargeKg: number;
   readonly inclinationMdeg: number; readonly driveTorqueNm: number; readonly crestSettleUm: number;
+  readonly measuredChannels?: MeasuredChannelMask;
+}
+
+export const isChannelMeasured = (cell: SectorCell, channel: MeasuredChannelMask): boolean => {
+  const mask = cell.measuredChannels ?? ALL_MEASURED_CHANNELS;
+  return (mask & channel) !== 0;
+};
+
+export const cellMeasuredMask = (cell: SectorCell): MeasuredChannelMask => cell.measuredChannels ?? ALL_MEASURED_CHANNELS;
+
+export type EvidenceChannelName = "RAW_DISCHARGE" | "INCLINATION" | "DRIVE_TORQUE" | "CREST_SETTLE";
+
+export const EVIDENCE_CHANNELS: readonly { readonly name: EvidenceChannelName; readonly bit: MeasuredChannelMask }[] = [
+  { name: "RAW_DISCHARGE", bit: CHANNEL_RAW_DISCHARGE },
+  { name: "INCLINATION", bit: CHANNEL_INCLINATION },
+  { name: "DRIVE_TORQUE", bit: CHANNEL_DRIVE_TORQUE },
+  { name: "CREST_SETTLE", bit: CHANNEL_CREST_SETTLE },
+];
+
+export function channelNameForBit(bit: MeasuredChannelMask): EvidenceChannelName | undefined {
+  return EVIDENCE_CHANNELS.find((c) => c.bit === bit)?.name;
+}
+
+export function channelBitForName(name: string): MeasuredChannelMask | undefined {
+  return EVIDENCE_CHANNELS.find((c) => c.name === name)?.bit;
+}
+
+export function channelValueRange(name: EvidenceChannelName): { readonly min: number; readonly max: number } {
+  switch (name) {
+    case "RAW_DISCHARGE": return { min: 0, max: 2_000_000 };
+    case "INCLINATION": return { min: -15000, max: 25000 };
+    case "DRIVE_TORQUE": return { min: 0, max: 5_000_000 };
+    case "CREST_SETTLE": return { min: 0, max: 2_000_000 };
+  }
 }
 
 export interface SlewSectorSweepPayload {
@@ -215,6 +265,25 @@ export function validatePayloadSemantics(payload: TelemetryPayload, recordSeq: n
         assertIntInRange(cell.inclinationMdeg, -15000, 25000, "inclinationMdeg", byteOffset);
         assertIntInRange(cell.driveTorqueNm, 0, 5_000_000, "driveTorqueNm", byteOffset);
         assertIntInRange(cell.crestSettleUm, 0, 2_000_000, "crestSettleUm", byteOffset);
+        if (cell.measuredChannels !== undefined) {
+          const mask = cell.measuredChannels;
+          if (!Number.isInteger(mask) || mask < 1 || mask > ALL_MEASURED_CHANNELS) {
+            throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", `扇区 ${cell.sectorIndex} 通道在场掩码非法: ${mask}`, byteOffset);
+          }
+          // 不可测通道不得携带伪造数值：缺测即必须为零占位，零值是否代表测量由掩码单独表达。
+          if (isChannelMeasured(cell, CHANNEL_RAW_DISCHARGE) === false && cell.rawDischargeKg !== 0) {
+            throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", `扇区 ${cell.sectorIndex} 排料缺测但数值非零`, byteOffset);
+          }
+          if (isChannelMeasured(cell, CHANNEL_INCLINATION) === false && cell.inclinationMdeg !== 0) {
+            throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", `扇区 ${cell.sectorIndex} 倾角缺测但数值非零`, byteOffset);
+          }
+          if (isChannelMeasured(cell, CHANNEL_DRIVE_TORQUE) === false && cell.driveTorqueNm !== 0) {
+            throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", `扇区 ${cell.sectorIndex} 扭矩缺测但数值非零`, byteOffset);
+          }
+          if (isChannelMeasured(cell, CHANNEL_CREST_SETTLE) === false && cell.crestSettleUm !== 0) {
+            throw new CodecFaultError("PARTIAL_CHANNEL_MASK_INVALID", `扇区 ${cell.sectorIndex} 沉降缺测但数值非零`, byteOffset);
+          }
+        }
       }
       return;
     }

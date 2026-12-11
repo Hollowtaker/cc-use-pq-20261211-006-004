@@ -6,8 +6,10 @@ import { encodeTelemetryArchive, encodeTelemetryFrame } from "../capsule/envelop
 import { CapsuleTranscoder } from "../capsule/transcoder.js";
 import { CartridgeJournalStore } from "../cartridge/journalStore.js";
 import {
-  buildSyntheticSealedPassRecords, craftUnaryOverflowBombFrame, runDeterministicFuzzCampaign,
+  buildSyntheticPartialTorquePass, buildSyntheticSealedPassRecords, craftUnaryOverflowBombFrame,
+  runDeterministicFuzzCampaign,
 } from "../fuzz/adversarialMutator.js";
+import { exportHandoffArtifact, verifyHandoffArtifact } from "../cartridge/handoff.js";
 import { ProtocolRevision, RecordKind } from "../types/contracts.js";
 
 function readFlag(args: readonly string[], flag: string): string | undefined {
@@ -120,6 +122,56 @@ export function runCli(argv: readonly string[]): number {
     fs.writeFileSync(outputPath, res.outputBuffer);
     process.stdout.write(`${JSON.stringify({ ok: true, outputSha256: res.outputSha256, frameCount: res.frameMappings.length, bypassedSpans: res.bypassedCorruptSpans.length }, null, 2)}\n`);
     return 0;
+  }
+  if (subcommand === "handoff") {
+    const storeDir = readFlag(argv, "--store");
+    const outputPath = readFlag(argv, "--output");
+    if (!storeDir || !outputPath) {
+      process.stderr.write("用法: handoff --store <目录> --output <交接件.gz>\n");
+      return 2;
+    }
+    const store = CartridgeJournalStore.openOrRecover(storeDir);
+    const artifact = exportHandoffArtifact(store.auditCurrentState());
+    fs.writeFileSync(outputPath, artifact.gzip);
+    process.stdout.write(`${JSON.stringify({ ok: true, output: outputPath, gzipSha256: artifact.gzipSha256, byteLength: artifact.gzip.length, passes: artifact.payload.passes.length, gaps: artifact.payload.totals.gapCount, supplements: artifact.payload.totals.supplementCount }, null, 2)}\n`);
+    return 0;
+  }
+  if (subcommand === "handoff-verify") {
+    const inputPath = readFlag(argv, "--input");
+    if (!inputPath) {
+      process.stderr.write("用法: handoff-verify --input <交接件.gz>\n");
+      return 2;
+    }
+    const verification = verifyHandoffArtifact(fs.readFileSync(inputPath));
+    process.stdout.write(`${JSON.stringify(verification, null, 2)}\n`);
+    return verification.valid ? 0 : 1;
+  }
+  if (subcommand === "partial-demo") {
+    const requestedStore = readFlag(argv, "--store");
+    const storeDir = requestedStore ?? fs.mkdtempSync(path.join(os.tmpdir(), "slewbox-partial-"));
+    const store = CartridgeJournalStore.openOrRecover(storeDir);
+    const built = buildSyntheticPartialTorquePass({ rigId: 900, passId: 1, sweepCount: 8, torqueGapSweeps: [2, 5] });
+    store.ingestCartridge("partial-demo", encodeTelemetryArchive(built.records));
+    const pending = store.auditCurrentState().passes[0];
+    const ledger = store.getLedger();
+    const supplements = built.torqueGapCoordinates.map((g) => {
+      const sweep = ledger.getPassState(900, 1)?.sweeps.get(g.sweepSeq);
+      return {
+        rigId: 900, passId: 1, sweepSeq: g.sweepSeq, sectorIndex: g.sectorIndex, driveTorqueNm: 930_000,
+        sourceCartridgeId: sweep?.primaryCartridgeId ?? "", sourceStartOffset: sweep?.primaryStartOffset ?? 0,
+        sourceEndOffset: sweep?.primaryEndOffset ?? 0, sourceRawSha256: sweep?.primaryRawSha256 ?? "",
+      };
+    });
+    const outcome = store.submitTorqueSupplements("cli-partial", supplements);
+    const healed = store.auditCurrentState().passes[0];
+    process.stdout.write(`${JSON.stringify({
+      pendingStatus: pending?.status, pendingChecks: pending?.itemChecks,
+      torqueGaps: pending?.torqueGaps.map((g) => [g.rigId, g.passId, g.sweepSeq, g.sectorIndex]),
+      supplementOutcome: { status: outcome.status, acceptedCount: outcome.acceptedCount },
+      healedStatus: healed?.status, healedChecks: healed?.itemChecks,
+    }, null, 2)}\n`);
+    if (requestedStore === undefined) fs.rmSync(storeDir, { recursive: true, force: true });
+    return outcome.status === "ACCEPTED" && healed?.status === "SEALED_RELEASED" ? 0 : 1;
   }
   if (subcommand === "fuzz-verify") {
     const seed = Number(readFlag(argv, "--seed") ?? "20261211");

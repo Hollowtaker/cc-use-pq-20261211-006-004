@@ -15,6 +15,81 @@ import {
   splitIntoChunks,
 } from "../src/fuzz/adversarialMutator.js";
 import { RecordKind } from "../src/types/contracts.js";
+import { buildSyntheticPartialTorquePass } from "../src/fuzz/adversarialMutator.js";
+import { buildOldStationDelivery, exportHandoffArtifact, verifyHandoffArtifact } from "../src/cartridge/handoff.js";
+
+interface PartialChannelAcceptanceOutcome {
+  readonly sweepCount: number;
+  readonly torqueGapCount: number;
+  readonly pendingStatus: string;
+  readonly healedStatus: string;
+  readonly handoffValid: boolean;
+  readonly handoffBytes: number;
+  readonly oldStationAssociationBytes: number;
+  readonly combinedBytesWithinBudget: boolean;
+}
+
+function runPartialChannelAcceptance(workDir: string): PartialChannelAcceptanceOutcome {
+  const sweepCount = 1000;
+  const gapSweeps = Array.from({ length: 20 }, (_, i) => i * 47 + 3).filter((v) => v < sweepCount);
+  const built = buildSyntheticPartialTorquePass({
+    rigId: 812, passId: 4, sweepCount, torqueGapSweeps: gapSweeps, sectorsPerSweep: 1,
+  });
+  const partialStoreDir = path.join(workDir, "partial-store");
+  const store = CartridgeJournalStore.openOrRecover(partialStoreDir);
+  store.ingestCartridge("partial-large", encodeTelemetryArchive(built.records));
+
+  const pending = store.auditCurrentState();
+  assert.equal(pending.passes[0]?.status, "TORQUE_EVIDENCE_PENDING");
+  assert.equal(pending.passes[0]?.torqueGaps.length, built.torqueGapCoordinates.length);
+  assert.equal(
+    pending.passes[0]?.itemChecks.find((c) => c.item === "DISCHARGE_MASS")?.status,
+    "CONFIRMED",
+  );
+  assert.equal(
+    pending.passes[0]?.itemChecks.find((c) => c.item === "CREST_SETTLE")?.status,
+    "CONFIRMED",
+  );
+  const ledger = store.getLedger();
+  const supplements = built.torqueGapCoordinates.map((g) => {
+    const sweep = ledger.getPassState(812, 4)?.sweeps.get(g.sweepSeq);
+    assert.notEqual(sweep, undefined);
+    return {
+      rigId: 812, passId: 4, sweepSeq: g.sweepSeq, sectorIndex: g.sectorIndex, driveTorqueNm: 640_000,
+      sourceCartridgeId: sweep?.primaryCartridgeId ?? "", sourceStartOffset: sweep?.primaryStartOffset ?? 0,
+      sourceEndOffset: sweep?.primaryEndOffset ?? 0, sourceRawSha256: sweep?.primaryRawSha256 ?? "",
+    };
+  });
+  const supplementOutcome = store.submitTorqueSupplements("accept-partial-supp", supplements);
+  assert.equal(supplementOutcome.status, "ACCEPTED");
+  const healed = store.auditCurrentState();
+  assert.equal(healed.passes[0]?.status, "SEALED_RELEASED");
+
+  const artifact = exportHandoffArtifact(pending);
+  const verified = verifyHandoffArtifact(artifact.gzip);
+  assert.equal(verified.valid, true);
+  assert.equal(verified.supplementCount, 0);
+  const healedArtifact = exportHandoffArtifact(healed);
+  assert.equal(verifyHandoffArtifact(healedArtifact.gzip).valid, true);
+  const oldDelivery = buildOldStationDelivery(ledger, pending);
+  assert.equal(oldDelivery.sbr1.frameCount, 0);
+  const combined = artifact.gzip.length + oldDelivery.associationGzip.length;
+  const healedCombined = healedArtifact.gzip.length + buildOldStationDelivery(ledger, healed).associationGzip.length;
+  assert.equal(combined <= 12 * 1024, true);
+  assert.equal(healedCombined <= 12 * 1024, true);
+
+  const reopened = CartridgeJournalStore.openOrRecover(partialStoreDir);
+  assert.equal(reopened.auditCurrentState().passes[0]?.status, "SEALED_RELEASED");
+  assert.equal(reopened.auditCurrentState().passes[0]?.supplements.length, supplements.length);
+
+  return {
+    sweepCount, torqueGapCount: built.torqueGapCoordinates.length,
+    pendingStatus: pending.passes[0]?.status ?? "", healedStatus: healed.passes[0]?.status ?? "",
+    handoffValid: verified.valid, handoffBytes: artifact.gzip.length,
+    oldStationAssociationBytes: oldDelivery.associationGzip.length,
+    combinedBytesWithinBudget: combined <= 12 * 1024 && healedCombined <= 12 * 1024,
+  };
+}
 
 function runAcceptance(): void {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "slewbox-acceptance-"));
@@ -127,6 +202,7 @@ function runAcceptance(): void {
     assert.equal(fuzzResult.sentinelRecoveries, 48);
     assert.equal(fuzzResult.chunkEquivalencePasses, 48);
 
+    const partialOutcome = runPartialChannelAcceptance(workDir);
     process.stdout.write(
       `${JSON.stringify({
         acceptance: "PASSED",
@@ -135,6 +211,7 @@ function runAcceptance(): void {
         isolatedCorruptSpans: finalAudit.corruptSpanTotal,
         verifiedCertificates: [cert1.certificateId, cert2.certificateId],
         fuzzIterations: fuzzResult.iterations,
+        partialChannel: partialOutcome,
       }, null, 2)}\n`,
     );
   } finally {

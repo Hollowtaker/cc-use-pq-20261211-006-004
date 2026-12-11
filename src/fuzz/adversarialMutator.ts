@@ -3,9 +3,10 @@ import { encodeTelemetryArchive, encodeTelemetryFrame } from "../capsule/envelop
 import { scanChunkedBuffers, scanTelemetryBuffer, StreamScanResult } from "../capsule/streamScanner.js";
 import { CapsuleTranscoder } from "../capsule/transcoder.js";
 import {
-  CodecFaultCode, computeSectorMaskTriple, crc16Modbus, crc32Ieee, FLAG_BITPACK_RICE,
-  HEADER_BYTE_LENGTH, MAGIC_SBR2, MAX_UNARY_QUOTIENT, ProtocolRevision, RecordKind,
-  SectorCell, TelemetryRecordInput, TRAILER_BYTE_LENGTH,
+  CHANNEL_CREST_SETTLE, CHANNEL_INCLINATION,
+  CHANNEL_RAW_DISCHARGE, CodecFaultCode, computeSectorMaskTriple, crc16Modbus, crc32Ieee,
+  FLAG_BITPACK_RICE, HEADER_BYTE_LENGTH, MAGIC_SBR2, MAX_UNARY_QUOTIENT, ProtocolRevision,
+  RecordKind, SectorCell, TelemetryRecordInput, TOTAL_SECTORS, TRAILER_BYTE_LENGTH,
 } from "../types/contracts.js";
 
 export class Mulberry32Rng {
@@ -92,8 +93,91 @@ export function buildSyntheticSealedPassRecords(options: SyntheticPassBuildOptio
   return records;
 }
 
-export function sealArbitrarySbr2Payload(
-  kind: RecordKind, declaredUnits: number, payloadBytes: Uint8Array, flags = FLAG_BITPACK_RICE, rigId = 1, passId = 1, recordSeq = 2,
+export interface SyntheticPartialPassOptions {
+  readonly rigId: number; readonly passId: number;
+  /** 排料帧总数（含缺测帧）。 */
+  readonly sweepCount: number;
+  /** 发生扭矩缺测的排料帧序号（从 0 开始），其余通道保持有效。 */
+  readonly torqueGapSweeps: readonly number[];
+  /** 每帧覆盖的扇区数，默认 2。 */
+  readonly sectorsPerSweep?: number;
+}
+
+export interface SyntheticPartialPassBuild {
+  readonly records: TelemetryRecordInput[];
+  /** 被刻意置为扭矩缺测的 (排料序号, 扇区号) 集合。 */
+  readonly torqueGapCoordinates: readonly { readonly sweepSeq: number; readonly sectorIndex: number }[];
+}
+
+/**
+ * 生成“排料与沉降可证实、扭矩部分缺测”的 v2 合成趟次。
+ * 缺测扇区的扭矩字段以零占位，但 measuredChannels 不含扭矩位，所以零值不会被当作测量。
+ */
+export function buildSyntheticPartialTorquePass(options: SyntheticPartialPassOptions): SyntheticPartialPassBuild {
+  const { rigId, passId } = options;
+  const sectorsPerSweep = options.sectorsPerSweep ?? 2;
+  const gapSweeps = new Set(options.torqueGapSweeps);
+  const records: TelemetryRecordInput[] = [{
+    revision: 2, rigId, passId, recordSeq: 1,
+    payload: {
+      kind: RecordKind.CALIBRATION_ANCHOR, anchorEpoch: 20 + passId, scalePermille: 1000, zeroOffsetKg: 0,
+      maxSectorLoadKg: 450_000, maxCrestSettleUm: 180_000,
+    },
+  }];
+  const torqueGapCoordinates: Array<{ sweepSeq: number; sectorIndex: number }> = [];
+  const sweepCells: SectorCell[][] = [];
+  for (let sweep = 0; sweep < options.sweepCount; sweep += 1) {
+    const cells: SectorCell[] = [];
+    for (let k = 0; k < sectorsPerSweep; k += 1) {
+      const sectorIndex = (sweep * sectorsPerSweep + k) % TOTAL_SECTORS;
+      const baseTorque = 720_000 + ((sweep * 7 + k * 13) % 180) * 1000;
+      const baseDischarge = 20_000 + ((sweep * 17 + k * 5) % 40) * 100;
+      const baseSettle = 8_000 + ((sweep * 11 + k * 3) % 30) * 100;
+      if (gapSweeps.has(sweep)) {
+        cells.push({
+          sectorIndex, rawDischargeKg: baseDischarge, inclinationMdeg: 1_200, driveTorqueNm: 0,
+          crestSettleUm: baseSettle,
+          measuredChannels: CHANNEL_RAW_DISCHARGE | CHANNEL_INCLINATION | CHANNEL_CREST_SETTLE,
+        });
+        torqueGapCoordinates.push({ sweepSeq: sweep + 2, sectorIndex });
+      } else {
+        cells.push({
+          sectorIndex, rawDischargeKg: baseDischarge, inclinationMdeg: 1_200, driveTorqueNm: baseTorque,
+          crestSettleUm: baseSettle,
+        });
+      }
+    }
+    sweepCells.push(cells);
+  }
+  for (let sweep = 0; sweep < sweepCells.length; sweep += 1) {
+    records.push({
+      revision: 2, rigId, passId, recordSeq: sweep + 2,
+      payload: { kind: RecordKind.SLEW_SECTOR_SWEEP, sweepDurationSec: 40, cells: sweepCells[sweep] ?? [] },
+    });
+  }
+  const firstSweepSeq = 2, lastSweepSeq = sweepCells.length + 1;
+  let totalMass = 0, peakTorque = 0;
+  const active = new Set<number>();
+  for (const cells of sweepCells) {
+    for (const c of cells) {
+      active.add(c.sectorIndex);
+      totalMass += Math.round((Math.max(0, c.rawDischargeKg) * 1000) / 1000);
+      if (c.driveTorqueNm > peakTorque) peakTorque = c.driveTorqueNm;
+    }
+  }
+  const mask = computeSectorMaskTriple([...active]);
+  records.push({
+    revision: 2, rigId, passId, recordSeq: lastSweepSeq + 1,
+    payload: {
+      kind: RecordKind.PASS_SEAL_DIGEST, firstSweepSeq, lastSweepSeq, expectedSweepCount: sweepCells.length,
+      expectedCalibratedMassKg: totalMass, expectedPeakTorqueNm: peakTorque,
+      activeSectorMaskLo: mask.lo, activeSectorMaskMid: mask.mid, activeSectorMaskHi: mask.hi,
+    },
+  });
+  return { records, torqueGapCoordinates };
+}
+
+export function sealArbitrarySbr2Payload(  kind: RecordKind, declaredUnits: number, payloadBytes: Uint8Array, flags = FLAG_BITPACK_RICE, rigId = 1, passId = 1, recordSeq = 2,
 ): Buffer {
   const frame = Buffer.alloc(HEADER_BYTE_LENGTH + payloadBytes.length + TRAILER_BYTE_LENGTH);
   frame.writeUInt32BE(MAGIC_SBR2 >>> 0, 0);
